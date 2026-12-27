@@ -224,7 +224,8 @@ unsafe extern "C" {
     ) -> c_int;
 
     #[cfg(feature = "sep-operation")]
-    fn sep_keybag_run_notification_relay(
+    fn sep_keybag_run_notification_relay_reuse(
+        reuse: c_int,
         acquisition_timeout_ms: u32,
         poll_timeout_ms: u32,
         cancelled: Option<RawSepCancelled>,
@@ -1059,6 +1060,7 @@ unsafe extern "C" fn observe_keystore_reply(selector: u8, status: c_int, outer: 
 
 #[cfg(feature = "sep-operation")]
 pub(super) fn run_sep_notification_relay<C, F>(
+    reuse: c_int,
     acquisition_timeout_ms: u32,
     poll_timeout_ms: u32,
     cancellation: &C,
@@ -1086,7 +1088,8 @@ where
     // lease. The callbacks retain nothing and Rust unwinding is contained
     // until native teardown has completed.
     let status = unsafe {
-        sep_keybag_run_notification_relay(
+        sep_keybag_run_notification_relay_reuse(
+            reuse,
             acquisition_timeout_ms,
             poll_timeout_ms,
             Some(sep_relay_cancelled::<C, F>),
@@ -1944,7 +1947,7 @@ mod keystore_observer_tests {
         })
         .join()
         .unwrap();
-        let (status, ready) = run_sep_notification_relay(100, 25, &|| true, || true);
+        let (status, ready) = run_sep_notification_relay(0, 100, 25, &|| true, || true);
         // SAFETY: restore the observer that preceded this test.
         let restored = unsafe { sep_session_set_keystore_observer(original) };
         assert!(other_thread_was_empty);
@@ -1993,7 +1996,7 @@ mod cleanup_observer_tests {
         );
         assert_sentinel_installed();
         assert_eq!(
-            run_sep_notification_relay(100, 25, &|| true, || true).0,
+            run_sep_notification_relay(0, 100, 25, &|| true, || true).0,
             -103
         );
         assert_sentinel_installed();

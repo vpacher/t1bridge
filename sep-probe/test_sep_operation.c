@@ -107,6 +107,8 @@ struct fake_operation {
 	unsigned int authorization_event_count;
 	int passphrase_replaced;
 	int keybag_authorization;
+	unsigned int formless_verify_calls;
+	unsigned int malformed_device_state_call;
 };
 
 struct callback_state {
@@ -174,6 +176,7 @@ struct prepared_keybag_state {
 struct relay_callback_state {
 	unsigned int calls;
 	int fail;
+	enum sep_keybag_relay_reuse reuse;
 	struct fake_operation *fake;
 	struct fake_keybag_store *store;
 	const uint8_t *expected_selectors;
@@ -548,7 +551,12 @@ static enum sep_urb_status fake_exchange(void *context,
 				present = !fake->biometric_keybag_missing;
 				bad_state = fake->biometric_keybag_bad_state;
 			}
-			if (present)
+			if (fake->malformed_device_state_call ==
+			    fake->keystore_calls) {
+				/* Declared DER length exceeds the reply. */
+				store_u32_le(typed, 100);
+				typed_length = sizeof(uint32_t) + 2U;
+			} else if (present)
 				typed_length = build_device_state(typed, bad_state);
 			else
 				inner_result = -3;
@@ -582,6 +590,9 @@ static enum sep_urb_status fake_exchange(void *context,
 				fake->default_system_keybag_present = 1;
 			} else {
 				EXPECT(target == SEP_KEYBAG_BIOMETRIC_HANDLE);
+				/* Promotion replaces whatever the handle held. */
+				fake->biometric_keybag_missing = 0;
+				fake->biometric_keybag_bad_state = 0;
 				if (fake->keystore_selectors[fake->keystore_calls - 2U] ==
 				    SEP_KEYSTORE_SELECTOR_CREATE) {
 					EXPECT(load_u32_le(output + IPC_LENGTH_OFFSET) ==
@@ -644,6 +655,22 @@ static enum sep_urb_status fake_exchange(void *context,
 			store_u32_le(typed, sizeof(blob));
 			memcpy(typed + sizeof(uint32_t), blob, sizeof(blob));
 			typed_length = sizeof(uint32_t) + sizeof(blob);
+		} else if (selector == SEP_KEYSTORE_SELECTOR_VERIFY_SECRET &&
+			   load_u32_le(output + VERIFY_SECRET_BASE_SIZE +
+				       SEP_KEYSTORE_SECRET_SIZE) == 0) {
+			/* Relay reuse probe: the secret alone, no ACM form. */
+			++fake->formless_verify_calls;
+			EXPECT((int32_t)load_u32_le(
+				       output + IPC_FIRST_ARGUMENT_OFFSET) ==
+			       SEP_KEYBAG_BIOMETRIC_HANDLE);
+			EXPECT(load_u32_le(output + IPC_SECOND_ARGUMENT_OFFSET) ==
+			       SEP_KEYSTORE_SECRET_SIZE);
+			EXPECT(load_u32_le(header + DATA_LENGTH_OFFSET) ==
+			       VERIFY_SECRET_BASE_SIZE +
+				       SEP_KEYSTORE_SECRET_SIZE + sizeof(uint32_t));
+			EXPECT(memcmp(output + VERIFY_SECRET_BASE_SIZE,
+				      fake->expected_persistent_secret,
+				      SEP_KEYSTORE_SECRET_SIZE) == 0);
 		} else if (selector == SEP_KEYSTORE_SELECTOR_VERIFY_SECRET) {
 			record_authorization(fake, AUTH_VERIFY_SECRET);
 			EXPECT((int32_t)load_u32_le(
@@ -1244,9 +1271,171 @@ static enum sep_operation_result run_relay_fake(
 	ready->fake = fake;
 	ready->store = store;
 	fake->keybag_authorization = 1;
-	return sep_keybag_run_notification_relay_with_ops(
-		&operation_ops, &store_ops, 1000, 25, fake_cancelled, fake,
-		relay_ready, ready);
+	if (ready->reuse == SEP_KEYBAG_RELAY_REUSE_OFF)
+		return sep_keybag_run_notification_relay_with_ops(
+			&operation_ops, &store_ops, 1000, 25, fake_cancelled,
+			fake, relay_ready, ready);
+	return sep_keybag_run_notification_relay_reuse_with_ops(
+		&operation_ops, &store_ops, ready->reuse, 1000, 25,
+		fake_cancelled, fake, relay_ready, ready);
+}
+
+static void prepare_reuse_case(struct fake_operation *fake,
+			       struct fake_keybag_store *store,
+			       struct relay_callback_state *ready,
+			       enum sep_keybag_relay_reuse reuse,
+			       const uint8_t *expected, size_t expected_count)
+{
+	*fake = make_fake();
+	*store = (struct fake_keybag_store){
+		.load_result = SEP_KEYBAG_STORE_EXISTING,
+	};
+	*ready = (struct relay_callback_state){
+		.reuse = reuse,
+		.expected_selectors = expected,
+		.expected_selector_count = expected_count,
+	};
+	memset(store->loaded.secret, 0x5a, sizeof(store->loaded.secret));
+	memset(fake->expected_persistent_secret, 0x5a,
+	       sizeof(fake->expected_persistent_secret));
+	store->loaded.blob[0] = 1;
+	store->loaded.blob_length = 1;
+	fake->cancel_after_receive = 1;
+	fake->interrupt_receive_call = 1;
+}
+
+static void test_shared_relay_reuses_promoted_keybag_or_replays(void)
+{
+	static const uint8_t reused_by_presence[] = {
+		SEP_KEYSTORE_SELECTOR_SET_ENVIRONMENT,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+	};
+	static const uint8_t reused_when_verified[] = {
+		SEP_KEYSTORE_SELECTOR_SET_ENVIRONMENT,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_VERIFY_SECRET,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+	};
+	static const uint8_t replayed_after_probe[] = {
+		SEP_KEYSTORE_SELECTOR_SET_ENVIRONMENT,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_LOAD,
+		SEP_KEYSTORE_SELECTOR_MAKE_SYSTEM,
+		SEP_KEYSTORE_SELECTOR_LOCK_STATE,
+		SEP_KEYSTORE_SELECTOR_GET_CONFIGURATION,
+		SEP_KEYSTORE_SELECTOR_UNLOCK,
+		SEP_KEYSTORE_SELECTOR_LOCK_STATE,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+	};
+	static const uint8_t replayed_after_rejected_secret[] = {
+		SEP_KEYSTORE_SELECTOR_SET_ENVIRONMENT,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+		SEP_KEYSTORE_SELECTOR_VERIFY_SECRET,
+		SEP_KEYSTORE_SELECTOR_LOAD,
+		SEP_KEYSTORE_SELECTOR_MAKE_SYSTEM,
+		SEP_KEYSTORE_SELECTOR_LOCK_STATE,
+		SEP_KEYSTORE_SELECTOR_GET_CONFIGURATION,
+		SEP_KEYSTORE_SELECTOR_UNLOCK,
+		SEP_KEYSTORE_SELECTOR_LOCK_STATE,
+		SEP_KEYSTORE_SELECTOR_DEVICE_STATE,
+	};
+	const enum sep_keybag_relay_reuse levels[] = {
+		SEP_KEYBAG_RELAY_REUSE_PRESENCE,
+		SEP_KEYBAG_RELAY_REUSE_VERIFIED,
+	};
+	struct fake_operation fake;
+	struct fake_keybag_store store;
+	struct relay_callback_state ready;
+	struct sep_operation_ops operation_ops;
+	const struct sep_keybag_store_ops store_ops = {
+		.context = &store,
+		.load = fake_keybag_load,
+		.persist_absent = fake_keybag_persist,
+	};
+	size_t level;
+
+	/* Present and unlocked: no load, promotion, or unlock is replayed. */
+	prepare_reuse_case(&fake, &store, &ready,
+			   SEP_KEYBAG_RELAY_REUSE_PRESENCE, reused_by_presence,
+			   sizeof(reused_by_presence));
+	EXPECT(run_relay_fake(&fake, &store, &ready) == SEP_OPERATION_OK);
+	EXPECT(ready.calls == 1 && fake.formless_verify_calls == 0 &&
+	       store.persist_calls == 0 && fake.destroy_calls == 1);
+
+	/* Verified reuse adds exactly one formless secret check and no ACM. */
+	prepare_reuse_case(&fake, &store, &ready,
+			   SEP_KEYBAG_RELAY_REUSE_VERIFIED, reused_when_verified,
+			   sizeof(reused_when_verified));
+	EXPECT(run_relay_fake(&fake, &store, &ready) == SEP_OPERATION_OK);
+	EXPECT(ready.calls == 1 && fake.formless_verify_calls == 1 &&
+	       store.persist_calls == 0);
+
+	for (level = 0; level < sizeof(levels) / sizeof(levels[0]); ++level) {
+		/* Cold boot: an absent handle takes the unchanged replay. */
+		prepare_reuse_case(&fake, &store, &ready, levels[level],
+				   replayed_after_probe,
+				   sizeof(replayed_after_probe));
+		fake.biometric_keybag_missing = 1;
+		EXPECT(run_relay_fake(&fake, &store, &ready) ==
+		       SEP_OPERATION_OK);
+		EXPECT(ready.calls == 1 && fake.formless_verify_calls == 0 &&
+		       store.persist_calls == 0);
+
+		/* A locked or unknown state is never trusted. */
+		prepare_reuse_case(&fake, &store, &ready, levels[level],
+				   replayed_after_probe,
+				   sizeof(replayed_after_probe));
+		fake.biometric_keybag_bad_state = 1;
+		EXPECT(run_relay_fake(&fake, &store, &ready) ==
+		       SEP_OPERATION_OK);
+		EXPECT(ready.calls == 1 && fake.formless_verify_calls == 0 &&
+		       store.persist_calls == 0);
+	}
+
+	/* A bag that rejects the saved secret is replaced by the replay. */
+	prepare_reuse_case(&fake, &store, &ready,
+			   SEP_KEYBAG_RELAY_REUSE_VERIFIED,
+			   replayed_after_rejected_secret,
+			   sizeof(replayed_after_rejected_secret));
+	fake.rejected_keystore_selector = SEP_KEYSTORE_SELECTOR_VERIFY_SECRET;
+	fake.rejected_keystore_inner = -3;
+	EXPECT(run_relay_fake(&fake, &store, &ready) == SEP_OPERATION_OK);
+	EXPECT(ready.calls == 1 && store.persist_calls == 0);
+
+	/*
+	 * A malformed probe reply is a protocol failure, not a fallback: startup
+	 * ends before readiness, nothing is replayed, saved material is untouched.
+	 */
+	prepare_reuse_case(&fake, &store, &ready,
+			   SEP_KEYBAG_RELAY_REUSE_PRESENCE, NULL, 0);
+	fake.malformed_device_state_call = 4;
+	EXPECT(run_relay_fake(&fake, &store, &ready) ==
+	       SEP_OPERATION_ERROR_SESSION);
+	EXPECT(ready.calls == 0 && fake.keystore_calls == 4 &&
+	       fake.receive_calls == 0 && store.persist_calls == 0 &&
+	       fake.destroy_calls == 1);
+
+	/* An unknown level is rejected before any lock or USB work. */
+	prepare_reuse_case(&fake, &store, &ready,
+			   SEP_KEYBAG_RELAY_REUSE_PRESENCE, NULL, 0);
+	operation_ops = fake_ops(&fake);
+	EXPECT(sep_keybag_run_notification_relay_reuse_with_ops(
+		       &operation_ops, &store_ops,
+		       (enum sep_keybag_relay_reuse)3, 1000, 25, fake_cancelled,
+		       &fake, relay_ready, &ready) ==
+	       SEP_OPERATION_ERROR_ARGUMENT);
+	EXPECT(fake.open_lock_calls == 0 && ready.calls == 0 &&
+	       store.load_calls == 0);
+	sep_keystore_clear(&store, sizeof(store));
 }
 
 static void test_shared_relay_loads_without_rewrite_and_drains(void)
@@ -2160,6 +2349,7 @@ int main(void)
 	test_kernel_shared_lock_excludes_exclusive_owner();
 	test_shared_relay_loads_without_rewrite_and_drains();
 	test_shared_relay_fails_before_ready_on_state_or_protocol();
+	test_shared_relay_reuses_promoted_keybag_or_replays();
 	test_create_if_absent_rejects_existing_before_usb();
 	test_shared_relay_initializes_device_and_literal_default();
 	test_create_if_absent_rejects_unsafe_device_keybag_state();

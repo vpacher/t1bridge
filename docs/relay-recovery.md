@@ -71,6 +71,42 @@ delete keybags, re-enroll, reset the T1, or manufacture repeated authentication
 cycles to test a speculative fix. Downstream lock-screen backoff can reduce
 cycling; it cannot establish that the native cause is repaired.
 
+## Opt-in reuse experiment (fork, unproven on hardware)
+
+Authentication and enrollment run existing-only: they send no load or
+promotion and use the bag that the relay promoted before the broker stopped it.
+The promoted bag therefore outlives the relay's lease. On one MacBookPro14,3
+(v0.1.12, diagnostics on) a single `fprintd-verify` matched while the relay was
+stopped and cost two relay activations, each with a full `0x03`/`0x0d`/`0x18`
+replay.
+
+Relay startup can now ask before it replays. `T1BRIDGE_KEYBAG_REUSE` in
+`/etc/t1bridge/diagnostics.conf` selects the level; the relay reads it on its
+next start:
+
+| Value | Relay startup |
+| --- | --- |
+| unset or any other value | Unchanged: load, promote, unlock. Same requests as before. |
+| `presence` | One device-state read (`0x19`) of the biometric handle. Present and unlocked skips load, promotion and unlock. |
+| `verified` | As `presence`, then secret verification (`0x21`) with the saved secret and no ACM external form. Accepted skips the replay. |
+
+An absent handle (cold boot), a native rejection, a locked or unreadable state,
+and a rejected secret all take the unchanged replay. Only a transport or local
+failure ends startup. The probe creates no ACM context, never rewrites saved
+material, and adds no selector the project did not already send.
+ACM initialization and the final device-state read still run on every start.
+
+With diagnostics on, a reused start shows no `selector=0x03` record between
+`phase=relay result=begin` and readiness; a replayed start shows one.
+
+`sep-probe/test_sep_operation.c` covers both levels through the synthetic
+transport: reuse, absent handle, bad state, rejected secret, and an invalid
+level. This does not establish that reuse avoids the firmware limit, that the
+formless secret check is accepted by T1 firmware, or that the bag stays usable
+across suspend. Those need hardware evidence; the guidance above against
+manufactured cycles on affected machines still applies to anyone who has not
+accepted a possible power-off.
+
 ## Passive checkpoint, September 20
 
 A read-only check on MacBookPro13,3, kernel `7.2.3-arch1-3`, core/DKMS

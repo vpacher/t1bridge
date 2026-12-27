@@ -143,10 +143,48 @@ impl std::error::Error for SepOperationError {}
 /// Maximum receive poll used by the notification relay.
 pub const MAX_NOTIFICATION_RELAY_POLL: Duration = Duration::from_secs(1);
 
+/// How relay startup treats a biometric keybag that an earlier relay
+/// activation in this boot already promoted.
+///
+/// Authentication and enrollment use that promoted bag after the relay has
+/// stopped, so it outlives the relay's lease. Reuse skips the repeated native
+/// load, promotion, and unlock. Absent, locked, unknown, or secret-rejecting
+/// state always falls back to the full replay. Every level other than `Off` is
+/// opt-in and unproven on hardware.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(i32)]
+pub enum KeybagRelayReuse {
+    /// Always replay the saved blob.
+    #[default]
+    Off = 0,
+    /// Skip the replay when the biometric handle is present and unlocked.
+    Presence = 1,
+    /// As `Presence`, and the bag must also accept the saved secret.
+    Verified = 2,
+}
+
+impl KeybagRelayReuse {
+    /// Service environment variable that selects the level.
+    pub const ENVIRONMENT_VARIABLE: &'static str = "T1BRIDGE_KEYBAG_REUSE";
+
+    /// Parses the exact values `presence` and `verified`; anything else,
+    /// including an unset variable, keeps the unchanged replay.
+    #[must_use]
+    pub fn from_setting(value: Option<&std::ffi::OsStr>) -> Self {
+        match value.and_then(std::ffi::OsStr::to_str) {
+            Some("presence") => Self::Presence,
+            Some("verified") => Self::Verified,
+            _ => Self::Off,
+        }
+    }
+}
+
 /// Holds a shared, existing-only keybag lease and drains `BridgeOS` notifications.
 ///
 /// Readiness runs exactly once after safe persisted state has been loaded, made
-/// system, unlocked, validated, and the receive-only loop is ready. This call
+/// system, unlocked, validated, and the receive-only loop is ready; with a
+/// `reuse` level other than `Off`, a bag that is still promoted satisfies the
+/// load, promotion, and unlock. This call
 /// then blocks until `cancellation` is set or an error occurs. It never creates,
 /// serializes, rewrites, or exports an ACM credential.
 ///
@@ -155,6 +193,7 @@ pub const MAX_NOTIFICATION_RELAY_POLL: Duration = Duration::from_secs(1);
 /// Returns a static error for unsafe or absent state, acquisition/protocol
 /// failure, invalid time bounds, cancellation before readiness, or teardown.
 pub fn run_existing_keybag_notification_relay<F>(
+    reuse: KeybagRelayReuse,
     acquisition_timeout: Duration,
     poll_interval: Duration,
     cancellation: &impl SepCancellationSource,
@@ -170,6 +209,7 @@ where
     }
     let cancellation_predicate = || cancellation.is_cancelled();
     let (status, ready_called) = crate::ffi::run_sep_notification_relay(
+        reuse as i32,
         acquisition_timeout_ms,
         poll_timeout_ms,
         &cancellation_predicate,
@@ -654,12 +694,43 @@ mod tests {
     }
 
     #[test]
+    fn relay_reuse_is_opt_in_and_matches_the_native_levels() {
+        use std::ffi::OsStr;
+
+        assert_eq!(KeybagRelayReuse::default(), KeybagRelayReuse::Off);
+        assert_eq!(KeybagRelayReuse::Off as i32, 0);
+        assert_eq!(KeybagRelayReuse::Presence as i32, 1);
+        assert_eq!(KeybagRelayReuse::Verified as i32, 2);
+        assert_eq!(
+            KeybagRelayReuse::from_setting(Some(OsStr::new("presence"))),
+            KeybagRelayReuse::Presence
+        );
+        assert_eq!(
+            KeybagRelayReuse::from_setting(Some(OsStr::new("verified"))),
+            KeybagRelayReuse::Verified
+        );
+        for unchanged in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("Presence"),
+            Some("verified "),
+        ] {
+            assert_eq!(
+                KeybagRelayReuse::from_setting(unchanged.map(OsStr::new)),
+                KeybagRelayReuse::Off
+            );
+        }
+    }
+
+    #[test]
     fn relay_rejects_unbounded_poll_before_native_acquisition() {
         let cancellation = SepCancellation::new();
         let ready = Cell::new(false);
 
         assert_eq!(
             run_existing_keybag_notification_relay(
+                KeybagRelayReuse::Off,
                 Duration::from_secs(1),
                 MAX_NOTIFICATION_RELAY_POLL + Duration::from_millis(1),
                 &cancellation,
@@ -681,6 +752,7 @@ mod tests {
         cancellation.cancel();
         assert_eq!(
             run_existing_keybag_notification_relay(
+                KeybagRelayReuse::Off,
                 Duration::from_secs(1),
                 Duration::from_millis(25),
                 &cancellation,

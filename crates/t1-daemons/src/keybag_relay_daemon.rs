@@ -3,7 +3,9 @@
 use std::fmt;
 use std::time::Duration;
 
-use t1_platform::sep::{SepOperationError, run_existing_keybag_notification_relay};
+use t1_platform::sep::{
+    KeybagRelayReuse, SepOperationError, run_existing_keybag_notification_relay,
+};
 
 use crate::service_lifecycle::{ServiceLifecycle, ServiceLifecycleError};
 
@@ -40,7 +42,11 @@ impl std::error::Error for KeybagRelayDaemonError {}
 /// readiness notification, notification transport, or cleanup fails.
 pub fn run() -> Result<(), KeybagRelayDaemonError> {
     let lifecycle = ServiceLifecycle::install().map_err(KeybagRelayDaemonError::Lifecycle)?;
+    let reuse = KeybagRelayReuse::from_setting(
+        std::env::var_os(KeybagRelayReuse::ENVIRONMENT_VARIABLE).as_deref(),
+    );
     let relay_result = run_existing_keybag_notification_relay(
+        reuse,
         ACQUISITION_TIMEOUT,
         CANCELLATION_POLL,
         &lifecycle,

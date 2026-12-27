@@ -60,6 +60,7 @@ struct acm_verify_context {
 
 struct keybag_relay_context {
 	const struct sep_keybag_store_ops *store;
+	enum sep_keybag_relay_reuse reuse;
 	unsigned int poll_timeout_ms;
 	sep_keybag_ready_callback ready;
 	void *ready_context;
@@ -994,6 +995,71 @@ static int credential_adapter(void *context, const uint8_t *credential,
 		credential_length);
 }
 
+/*
+ * Decide whether relay startup may keep the biometric keybag that an earlier
+ * activation promoted.  Only a transport or local failure is an error: an
+ * absent bag, a native rejection, a locked or unreadable state, and a rejected
+ * secret all leave *reusable false so the caller replays the saved blob.
+ *
+ * The secret check deliberately carries no ACM external form.  Creating an ACM
+ * context that no biometric operation consumes would add firmware state to
+ * every activation.
+ */
+static enum sep_operation_result probe_promoted_keybag(
+	struct sep_operation *operation, struct sep_keystore_state *keystore,
+	uint64_t *timestamp, enum sep_keybag_relay_reuse reuse,
+	const uint8_t secret[SEP_KEYSTORE_SECRET_SIZE], bool *reusable)
+{
+	uint8_t request[SEP_RELAY_DATA_CAPACITY] = { 0 };
+	struct sep_keystore_operation request_operation = { 0 };
+	struct sep_keystore_reply reply = { 0 };
+	enum sep_operation_result result;
+
+	*reusable = false;
+	result = sep_operation_timestamp_us(operation, *timestamp, timestamp);
+	if (result == SEP_OPERATION_OK &&
+	    sep_keystore_build_device_state(
+		    keystore, *timestamp, SEP_KEYBAG_BIOMETRIC_HANDLE, request,
+		    sizeof(request), &request_operation) != SEP_KEYSTORE_OK)
+		result = SEP_OPERATION_ERROR_KEYBAG;
+	if (result == SEP_OPERATION_OK)
+		result = exchange(
+			operation, &request_operation, request, &reply);
+	if (result == SEP_OPERATION_REMOTE_ERROR) {
+		result = SEP_OPERATION_OK;
+		goto out;
+	}
+	if (result != SEP_OPERATION_OK || !unlocked_device_state(&reply))
+		goto out;
+	if (reuse == SEP_KEYBAG_RELAY_REUSE_PRESENCE) {
+		*reusable = true;
+		goto out;
+	}
+
+	sep_keystore_clear(request, sizeof(request));
+	sep_keystore_clear(&reply, sizeof(reply));
+	result = sep_operation_timestamp_us(operation, *timestamp, timestamp);
+	if (result == SEP_OPERATION_OK &&
+	    sep_keystore_build_verify_secret(
+		    keystore, *timestamp, SEP_KEYBAG_BIOMETRIC_HANDLE, secret,
+		    NULL, 0, request, sizeof(request),
+		    &request_operation) != SEP_KEYSTORE_OK)
+		result = SEP_OPERATION_ERROR_KEYBAG;
+	if (result == SEP_OPERATION_OK)
+		result = exchange(
+			operation, &request_operation, request, &reply);
+	if (result == SEP_OPERATION_REMOTE_ERROR)
+		result = SEP_OPERATION_OK;
+	else if (result == SEP_OPERATION_OK &&
+		 reply.kind == SEP_KEYSTORE_REPLY_NONE)
+		*reusable = true;
+
+out:
+	sep_keystore_clear(request, sizeof(request));
+	sep_keystore_clear(&reply, sizeof(reply));
+	return result;
+}
+
 static enum sep_operation_result keybag_operation_callback(
 	void *callback_context, struct sep_operation *operation)
 {
@@ -1082,6 +1148,7 @@ static enum sep_operation_result keybag_relay_callback(
 	uint32_t source_handle = 0;
 	struct sep_acm_outcome acm_outcome = { 0 };
 	bool biometric_keybag_absent = false;
+	bool reusable = false;
 	int stored;
 	enum sep_operation_result result;
 
@@ -1107,16 +1174,26 @@ static enum sep_operation_result keybag_relay_callback(
 		operation, &keystore, &timestamp, true);
 	if (result != SEP_OPERATION_OK)
 		goto out;
-	relay->failure_stage = "load biometric keybag";
-	result = create_or_load(
-		operation, &keybag, &material, &keystore, &timestamp,
-		&source_handle, stored);
-	if (result != SEP_OPERATION_OK)
-		goto out;
-	relay->failure_stage = "activate biometric keybag";
-	result = activate_and_validate(
-		operation, &keystore, &timestamp, source_handle, material.secret,
-		false);
+	if (relay->reuse != SEP_KEYBAG_RELAY_REUSE_OFF) {
+		relay->failure_stage = "probe promoted biometric keybag";
+		result = probe_promoted_keybag(
+			operation, &keystore, &timestamp, relay->reuse,
+			material.secret, &reusable);
+		if (result != SEP_OPERATION_OK)
+			goto out;
+	}
+	if (!reusable) {
+		relay->failure_stage = "load biometric keybag";
+		result = create_or_load(
+			operation, &keybag, &material, &keystore, &timestamp,
+			&source_handle, stored);
+		if (result != SEP_OPERATION_OK)
+			goto out;
+		relay->failure_stage = "activate biometric keybag";
+		result = activate_and_validate(
+			operation, &keystore, &timestamp, source_handle,
+			material.secret, false);
+	}
 	if (result == SEP_OPERATION_OK) {
 		relay->failure_stage = "initialize ACM";
 		result = acm_exchange(
@@ -1299,12 +1376,14 @@ enum sep_operation_result sep_keybag_run_prepared(
 static enum sep_operation_result run_keybag_notification_relay(
 	const struct sep_operation_ops *operation_ops,
 	const struct sep_keybag_store_ops *store_ops,
+	enum sep_keybag_relay_reuse reuse,
 	unsigned int acquisition_timeout_ms, unsigned int poll_timeout_ms,
 	sep_operation_cancelled cancelled, void *cancellation_context,
 	sep_keybag_ready_callback ready, void *ready_context, int production)
 {
 	struct keybag_relay_context context = {
 		.store = store_ops,
+		.reuse = reuse,
 		.poll_timeout_ms = poll_timeout_ms,
 		.ready = ready,
 		.ready_context = ready_context,
@@ -1313,6 +1392,9 @@ static enum sep_operation_result run_keybag_notification_relay(
 	enum sep_operation_result result;
 
 	if (!store_ops || !store_ops->load || !ready ||
+	    (reuse != SEP_KEYBAG_RELAY_REUSE_OFF &&
+	     reuse != SEP_KEYBAG_RELAY_REUSE_PRESENCE &&
+	     reuse != SEP_KEYBAG_RELAY_REUSE_VERIFIED) ||
 	    acquisition_timeout_ms == 0 || poll_timeout_ms == 0 ||
 	    poll_timeout_ms > SEP_KEYBAG_RELAY_MAX_POLL_MS)
 		return SEP_OPERATION_ERROR_ARGUMENT;
@@ -1330,6 +1412,20 @@ static enum sep_operation_result run_keybag_notification_relay(
 		       result;
 }
 
+enum sep_operation_result sep_keybag_run_notification_relay_reuse_with_ops(
+	const struct sep_operation_ops *operation_ops,
+	const struct sep_keybag_store_ops *store_ops,
+	enum sep_keybag_relay_reuse reuse,
+	unsigned int acquisition_timeout_ms, unsigned int poll_timeout_ms,
+	sep_operation_cancelled cancelled, void *cancellation_context,
+	sep_keybag_ready_callback ready, void *ready_context)
+{
+	return run_keybag_notification_relay(
+		operation_ops, store_ops, reuse, acquisition_timeout_ms,
+		poll_timeout_ms, cancelled, cancellation_context, ready,
+		ready_context, 0);
+}
+
 enum sep_operation_result sep_keybag_run_notification_relay_with_ops(
 	const struct sep_operation_ops *operation_ops,
 	const struct sep_keybag_store_ops *store_ops,
@@ -1337,10 +1433,22 @@ enum sep_operation_result sep_keybag_run_notification_relay_with_ops(
 	sep_operation_cancelled cancelled, void *cancellation_context,
 	sep_keybag_ready_callback ready, void *ready_context)
 {
+	return sep_keybag_run_notification_relay_reuse_with_ops(
+		operation_ops, store_ops, SEP_KEYBAG_RELAY_REUSE_OFF,
+		acquisition_timeout_ms, poll_timeout_ms, cancelled,
+		cancellation_context, ready, ready_context);
+}
+
+enum sep_operation_result sep_keybag_run_notification_relay_reuse(
+	enum sep_keybag_relay_reuse reuse,
+	unsigned int acquisition_timeout_ms, unsigned int poll_timeout_ms,
+	sep_operation_cancelled cancelled, void *cancellation_context,
+	sep_keybag_ready_callback ready, void *ready_context)
+{
 	return run_keybag_notification_relay(
-		operation_ops, store_ops, acquisition_timeout_ms,
+		NULL, &fixed_store_ops, reuse, acquisition_timeout_ms,
 		poll_timeout_ms, cancelled, cancellation_context, ready,
-		ready_context, 0);
+		ready_context, 1);
 }
 
 enum sep_operation_result sep_keybag_run_notification_relay(
@@ -1348,7 +1456,8 @@ enum sep_operation_result sep_keybag_run_notification_relay(
 	sep_operation_cancelled cancelled, void *cancellation_context,
 	sep_keybag_ready_callback ready, void *ready_context)
 {
-	return run_keybag_notification_relay(
-		NULL, &fixed_store_ops, acquisition_timeout_ms, poll_timeout_ms,
-		cancelled, cancellation_context, ready, ready_context, 1);
+	return sep_keybag_run_notification_relay_reuse(
+		SEP_KEYBAG_RELAY_REUSE_OFF, acquisition_timeout_ms,
+		poll_timeout_ms, cancelled, cancellation_context, ready,
+		ready_context);
 }

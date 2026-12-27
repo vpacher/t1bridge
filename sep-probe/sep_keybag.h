@@ -88,6 +88,21 @@ enum sep_operation_result sep_keybag_run_prepared_with_ops(
 	sep_keybag_credential_callback callback, void *callback_context,
 	sep_keybag_prepared_cleanup cleanup, void *cleanup_context);
 
+/*
+ * How relay startup treats a biometric keybag that an earlier relay activation
+ * in this boot already promoted.  Authentication and enrollment handoffs use
+ * that promoted bag after the relay has stopped, so it outlives the relay's
+ * lease.  Every level other than OFF is opt-in and unproven on hardware.
+ */
+enum sep_keybag_relay_reuse {
+	/* Always replay the saved blob: load, promote, unlock. */
+	SEP_KEYBAG_RELAY_REUSE_OFF = 0,
+	/* Skip the replay when the biometric handle is present and unlocked. */
+	SEP_KEYBAG_RELAY_REUSE_PRESENCE = 1,
+	/* As PRESENCE, and the bag must also accept the saved secret. */
+	SEP_KEYBAG_RELAY_REUSE_VERIFIED = 2,
+};
+
 /* Existing-only shared owner for idle BridgeOS keybag notifications. */
 enum sep_operation_result sep_keybag_run_notification_relay(
 	unsigned int acquisition_timeout_ms, unsigned int poll_timeout_ms,
@@ -97,6 +112,24 @@ enum sep_operation_result sep_keybag_run_notification_relay(
 enum sep_operation_result sep_keybag_run_notification_relay_with_ops(
 	const struct sep_operation_ops *operation_ops,
 	const struct sep_keybag_store_ops *store_ops,
+	unsigned int acquisition_timeout_ms, unsigned int poll_timeout_ms,
+	sep_operation_cancelled cancelled, void *cancellation_context,
+	sep_keybag_ready_callback ready, void *ready_context);
+
+/*
+ * As above with an explicit reuse level.  Absent, locked, unknown, or
+ * secret-rejecting state always falls back to the full replay.
+ */
+enum sep_operation_result sep_keybag_run_notification_relay_reuse(
+	enum sep_keybag_relay_reuse reuse,
+	unsigned int acquisition_timeout_ms, unsigned int poll_timeout_ms,
+	sep_operation_cancelled cancelled, void *cancellation_context,
+	sep_keybag_ready_callback ready, void *ready_context);
+
+enum sep_operation_result sep_keybag_run_notification_relay_reuse_with_ops(
+	const struct sep_operation_ops *operation_ops,
+	const struct sep_keybag_store_ops *store_ops,
+	enum sep_keybag_relay_reuse reuse,
 	unsigned int acquisition_timeout_ms, unsigned int poll_timeout_ms,
 	sep_operation_cancelled cancelled, void *cancellation_context,
 	sep_keybag_ready_callback ready, void *ready_context);
