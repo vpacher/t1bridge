@@ -46,9 +46,11 @@ check() {
 	cargo test --locked --workspace --all-targets --all-features
 	local dynamic_dependencies
 	dynamic_dependencies="$(readelf -d target/release/t1bridge)"
-	for library in libcurl.so.4 libarchive.so.13 libcrypto.so.3 liblzma.so.5; do
+	for library in libcurl.so.4 libarchive.so.13 liblzma.so.5; do
 		[[ "${dynamic_dependencies}" == *"Shared library: [${library}]"* ]]
 	done
+	# Arch moved from OpenSSL 3 to OpenSSL 4. Accept either soname.
+	[[ "${dynamic_dependencies}" == *"Shared library: [libcrypto.so."[34]"]"* ]]
 	make -C packaging/arch/t1bridge verify PKGBUILD="${startdir}/PKGBUILD"
 }
 
