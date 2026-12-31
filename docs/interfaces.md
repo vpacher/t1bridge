@@ -205,7 +205,10 @@ percentage against the kernel maximum, and rate-limits updates. The scaled
 value is sent through logind's exact admitted graphical-session brightness
 method with a 250 ms per-call deadline; the service sandbox keeps sysfs
 read-only. For a relative minor-one action, the service reads the live value
-and moves it by one sixteenth of the device range with endpoint clamping; the
+and moves it by one step with endpoint clamping. A keyboard-backlight step is
+one sixteenth of the device range. A display step is one thirty-second of the
+device range, and the display has one more level, at one percent, between its
+lowest step and zero. The
 renderer receives no sysfs path and needs no cached starting level. An absent,
 ambiguous, or failed class remains unsupported without affecting the other
 class or the Touch Bar session.

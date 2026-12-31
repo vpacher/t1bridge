@@ -10,7 +10,9 @@ const DISPLAY_CLASS: &str = "/sys/class/backlight";
 const LED_CLASS: &str = "/sys/class/leds";
 const KEYBOARD_BACKLIGHT_FUNCTION: &str = "kbd_backlight";
 const MAX_ATTRIBUTE_LENGTH: u64 = 20;
-const BRIGHTNESS_STEPS: u32 = 16;
+const DISPLAY_STEPS: u32 = 32;
+const KEYBOARD_STEPS: u32 = 16;
+const DISPLAY_FLOOR_DIVISOR: u32 = 100;
 
 /// A fixed brightness-control category exposed to the typed renderer IPC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,9 +149,12 @@ impl SystemBrightnessControls {
         })
     }
 
-    /// Reads the current hardware value and moves it by one of sixteen bounded
-    /// steps. The privileged service owns this read so renderers need no sysfs
-    /// access and cannot race a stale cached level into an absolute write.
+    /// Reads the current hardware value and moves it by one bounded step. The
+    /// keyboard backlight moves by one sixteenth of its range. The display
+    /// moves by one thirty-second of its range and has one more level, at one
+    /// percent, between its lowest step and zero. The privileged service owns
+    /// this read so renderers need no sysfs access and cannot race a stale
+    /// cached level into an absolute write.
     ///
     /// # Errors
     ///
@@ -164,11 +169,7 @@ impl SystemBrightnessControls {
         if current > device.maximum {
             return Err(BrightnessError::InvalidAttribute);
         }
-        let step = device.maximum.div_ceil(BRIGHTNESS_STEPS).max(1);
-        let value = match direction {
-            BrightnessStep::Down => current.saturating_sub(step),
-            BrightnessStep::Up => current.saturating_add(step).min(device.maximum),
-        };
+        let value = stepped_value(kind, device.maximum, current, direction);
         Ok(BrightnessSetting {
             kind,
             device_name: &device.name,
@@ -213,6 +214,36 @@ fn discover_unique(
     }
     let (path, name) = candidate.ok_or(BrightnessError::Unavailable)?;
     BrightnessDevice::open(&path, name)
+}
+
+fn stepped_value(
+    kind: BrightnessKind,
+    maximum: u32,
+    current: u32,
+    direction: BrightnessStep,
+) -> u32 {
+    match kind {
+        BrightnessKind::Keyboard => {
+            let step = maximum.div_ceil(KEYBOARD_STEPS).max(1);
+            match direction {
+                BrightnessStep::Down => current.saturating_sub(step),
+                BrightnessStep::Up => current.saturating_add(step).min(maximum),
+            }
+        }
+        BrightnessKind::Display => {
+            let step = maximum.div_ceil(DISPLAY_STEPS).max(1);
+            // The dimmest lit level. Zero can turn the backlight off, so the
+            // level above it is a visible one percent, not a full step.
+            let floor = maximum.div_ceil(DISPLAY_FLOOR_DIVISOR).max(1).min(step);
+            match direction {
+                BrightnessStep::Down if current <= floor => 0,
+                BrightnessStep::Down => current.saturating_sub(step).max(floor),
+                BrightnessStep::Up if current < floor => floor,
+                BrightnessStep::Up if current < step => step,
+                BrightnessStep::Up => current.saturating_add(step).min(maximum),
+            }
+        }
+    }
 }
 
 fn is_keyboard_backlight(name: &str) -> bool {
@@ -367,17 +398,17 @@ mod tests {
                 .step_setting(BrightnessKind::Display, BrightnessStep::Down)
                 .unwrap()
                 .value,
-            84
+            92
         );
         assert_eq!(
             controls
                 .step_setting(BrightnessKind::Display, BrightnessStep::Up)
                 .unwrap()
                 .value,
-            116
+            108
         );
 
-        fs::write(display.join("brightness"), "4\n").unwrap();
+        fs::write(display.join("brightness"), "2\n").unwrap();
         assert_eq!(
             controls
                 .step_setting(BrightnessKind::Display, BrightnessStep::Down)
@@ -401,6 +432,59 @@ mod tests {
                 .value,
             1
         );
+    }
+
+    #[test]
+    fn display_steps_pass_through_one_percent_next_to_zero() {
+        let step =
+            |current, direction| stepped_value(BrightnessKind::Display, 1023, current, direction);
+
+        let mut level = 0;
+        let mut up = Vec::new();
+        for _ in 0..4 {
+            level = step(level, BrightnessStep::Up);
+            up.push(level);
+        }
+        assert_eq!(up, [11, 32, 64, 96]);
+
+        let mut down = Vec::new();
+        for _ in 0..4 {
+            level = step(level, BrightnessStep::Down);
+            down.push(level);
+        }
+        assert_eq!(down, [64, 32, 11, 0]);
+        assert_eq!(step(0, BrightnessStep::Down), 0);
+
+        // A level that another program set between the steps keeps its offset,
+        // but never skips the one-percent level on the way down.
+        assert_eq!(step(40, BrightnessStep::Down), 11);
+        assert_eq!(step(20, BrightnessStep::Up), 32);
+        assert_eq!(step(1000, BrightnessStep::Up), 1023);
+        assert_eq!(step(1023, BrightnessStep::Down), 991);
+
+        // On a range too short for a separate level, the lowest step is it.
+        assert_eq!(
+            stepped_value(BrightnessKind::Display, 10, 0, BrightnessStep::Up),
+            1
+        );
+        assert_eq!(
+            stepped_value(BrightnessKind::Display, 10, 1, BrightnessStep::Up),
+            2
+        );
+        assert_eq!(
+            stepped_value(BrightnessKind::Display, 10, 1, BrightnessStep::Down),
+            0
+        );
+    }
+
+    #[test]
+    fn keyboard_steps_stay_one_sixteenth_of_the_range() {
+        let step =
+            |current, direction| stepped_value(BrightnessKind::Keyboard, 255, current, direction);
+        assert_eq!(step(0, BrightnessStep::Up), 16);
+        assert_eq!(step(48, BrightnessStep::Down), 32);
+        assert_eq!(step(10, BrightnessStep::Down), 0);
+        assert_eq!(step(250, BrightnessStep::Up), 255);
     }
 
     #[test]
