@@ -414,7 +414,7 @@ stay inactive until all fingers lift, including when provider failure restores
 the controls.
 
 Provider stdout is limited to 128 bytes and each process receives a 500 ms
-monotonic deadline. A status record is refreshed at most once per second.
+monotonic deadline. A status record is refreshed once every three seconds.
 Actions return exit status zero for accepted delivery; their output is ignored.
 Malformed, oversized, timed-out, signaled, nonzero, missing, or disappearing
 providers become unavailable without stopping or restarting the renderer.

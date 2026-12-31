@@ -23,7 +23,9 @@ const STATUS_MAGIC: &str = "T1BRIDGE-DESKTOP";
 const STATUS_VERSION: &str = "1";
 const STATUS_OUTPUT_LIMIT: usize = 128;
 const CALL_DEADLINE: Duration = Duration::from_millis(500);
-const STATUS_INTERVAL: Duration = Duration::from_secs(1);
+// Each status poll starts the provider process. Three seconds keeps the idle
+// cost low. The delay applies only to changes made outside the Touch Bar.
+const STATUS_INTERVAL: Duration = Duration::from_secs(3);
 const WAIT_INTERVAL: Duration = Duration::from_millis(5);
 const ACTION_QUEUE_CAPACITY: usize = 16;
 
